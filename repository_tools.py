@@ -1,4 +1,5 @@
 """Explicitly invoked repository operations; never merge or deploy."""
+import json
 import re
 import shutil
 import subprocess
@@ -23,7 +24,7 @@ def repository_status(path):
             "head": command([git, "rev-parse", "HEAD"], root),
             "status": command([git, "status", "--porcelain"], root)}
 
-def publish_draft(path, branch, title, body, expected_head):
+def publish_draft(path, branch, title, body, expected_head, *, repository, base):
     """Call only after explicit approval of the exact commit and destination."""
     if not re.fullmatch(r"ai-hq/[a-zA-Z0-9_-]+", branch):
         raise ValueError("Only dedicated ai-hq branches are allowed")
@@ -34,6 +35,22 @@ def publish_draft(path, branch, title, body, expected_head):
     git, gh = shutil.which("git"), shutil.which("gh")
     if not gh:
         raise RuntimeError("Install and authenticate GitHub CLI")
-    command([git, "push", "origin", "HEAD:refs/heads/" + branch], root)
-    return command([gh, "pr", "create", "--draft", "--head", branch,
-                    "--title", title, "--body", body], root)
+    target = f"https://github.com/{repository}.git"
+    if command([git, "remote", "get-url", "--push", "origin"], root) != target:
+        raise ValueError("GitHub destination changed; review again")
+    existing = json.loads(command([gh, "pr", "list", "--repo", repository, "--head", branch,
+                                   "--state", "all", "--json", "url,isDraft,baseRefName,headRefOid,state"], root))
+    if existing:
+        pr = existing[0]
+        if len(existing) == 1 and pr["state"] == "OPEN" and pr["isDraft"] and pr["baseRefName"] == base and pr["headRefOid"] == expected_head:
+            return pr["url"]
+        raise ValueError("A different PR already uses this branch")
+    ref = "refs/heads/" + branch
+    remote = command([git, "ls-remote", "--refs", target, ref], root)
+    if remote and remote != f"{expected_head}\t{ref}":
+        raise ValueError("Remote branch differs from the approved commit")
+    if not remote:
+        command([git, "-c", "core.hooksPath=.git/no-hooks", "push", f"--force-with-lease={ref}:",
+                 target, f"{expected_head}:{ref}"], root)
+    return command([gh, "pr", "create", "--repo", repository, "--draft", "--head", branch,
+                    "--base", base, "--title=" + title, "--body=" + body], root)

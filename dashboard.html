@@ -1,1 +1,83 @@
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI-HQ</title><style>*{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#172033;font:15px system-ui}aside{background:#151c29;color:white;padding:24px;width:220px;position:fixed;height:100vh}main{margin-left:220px;padding:32px;max-width:1400px}section{background:white;border:1px solid #dfe3e9;border-radius:12px;padding:20px;margin:16px 0}button,input,select,textarea{font:inherit;padding:10px;border:1px solid #c9ced8;border-radius:6px;max-width:100%}button{background:#245c46;color:white;cursor:pointer}aside button{display:block;width:100%;margin:10px 0;text-align:left;background:transparent;border:0}h1,h2{margin-top:0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.tile{border:1px solid #dfe3e9;padding:16px;border-radius:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere}textarea{width:100%}small{color:#667085} @media(max-width:700px){aside{position:static;width:auto;height:auto}main{margin:0;padding:15px}}</style></head><body><aside><h1>AI-HQ</h1><select id="company" aria-label="Workspace"></select><button id="new">+ New company</button><button onclick="show('overview')">Overview</button><button onclick="show('organization')">Organization</button><button onclick="show('queue')">Tasks</button><button onclick="show('activity')">Activity</button></aside><main><h1>Operations center</h1><p>Local AI execution · human-supervised workspace</p><p id="error" role="status"></p><section id="overview"><h2>Overview</h2><div class="grid" id="stats"></div></section><section id="organization"><h2>Organization & agent settings</h2><p>Founder → CEO → CTO → specialists (display hierarchy)</p><div class="grid" id="agents"></div></section><section id="goals"><h2>Company goals</h2><form id="goalform"><textarea id="goaltext" required maxlength="4000" placeholder="Set a company objective"></textarea><label>Repeat every (minutes; 0 = once) <input id="interval" type="number" min="0" max="43200" value="0"></label><button>Start goal</button></form><div id="goallist"></div></section><section id="queue"><h2>Task queue</h2><form id="form"><textarea id="task" required placeholder="Describe the task"></textarea><select id="role"></select><button>Assign and execute</button></form><div id="tasks"></div></section><section id="activity"><h2>Execution history</h2><div id="events"></div></section><small>Local Ollama required. Agents generate analysis only; Goal delegation supports bounded analysis tasks. GitHub writes are not connected.</small></main><script>const e=id=>document.getElementById(id);let cid=1;function show(id){e(id).scrollIntoView({behavior:'smooth'})}async function api(path,method='GET',body){const r=await fetch('/api/'+path,{method,headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!r.ok)throw Error(await r.text());return r.json()}function node(tag,text,parent){const n=document.createElement(tag);n.textContent=text;parent.append(n);return n}function option(select,value,label){const n=node('option',label,select);n.value=value}function err(x){e('error').textContent=x.message}async function companies(){const list=await api('companies');e('company').replaceChildren();for(const c of list)option(e('company'),c.id,c.name);e('company').value=cid}async function agents(){const list=await api('agents?company_id='+cid);e('agents').replaceChildren();e('role').replaceChildren();for(const a of list){option(e('role'),a.role,a.role);const box=node('div','',e('agents'));box.className='tile';node('strong',a.role,box);node('p',a.model,box);const b=node('button','Configure',box);b.onclick=async()=>{const model=prompt('Ollama model',a.model);if(!model)return;const instructions=prompt('Agent instructions',a.instructions);if(!instructions)return;try{await api('agents/'+encodeURIComponent(a.role)+'?company_id='+cid,'PUT',{model,instructions});await agents()}catch(x){err(x)}}}}async function refresh(){const current=cid;const [tasks,events,goals]=await Promise.all([api('tasks?company_id='+current),api('events?company_id='+current),api('goals?company_id='+current)]);if(current!==cid)return;e('goallist').replaceChildren();for(const g of goals){const b=node('div',g.title+' · '+(g.enabled?'enabled':'paused'),e('goallist'));if(g.enabled){const p=node('button','Pause recurrence',b);p.onclick=async()=>{try{await api('goals/'+g.id+'/pause','POST');await refresh()}catch(x){err(x)}}}}e('stats').replaceChildren();for(const [label,value] of [['Queued',tasks.filter(t=>t.status==='queued').length],['Running',tasks.filter(t=>t.status==='running').length],['Completed',tasks.filter(t=>t.status==='completed').length],['Tokens',tasks.reduce((s,t)=>s+(t.tokens||0),0)]]){const b=node('div','',e('stats'));b.className='tile';node('small',label,b);node('h2',value,b)}e('tasks').replaceChildren();for(const t of tasks){const b=node('div','',e('tasks'));b.className='tile';node('strong',t.title,b);node('p',t.agent+' · '+t.status,b);if(t.result)node('pre',t.result,b)}e('events').replaceChildren();for(const v of events)node('p',v.created_at+' · #'+v.task_id+' · '+v.message,e('events'))}e('company').onchange=async()=>{cid=Number(e('company').value);try{await agents();await refresh()}catch(x){err(x)}};e('new').onclick=async()=>{const name=prompt('Company name');if(!name)return;try{cid=(await api('companies','POST',{name})).id;await companies();await agents();await refresh()}catch(x){err(x)}};e('goalform').onsubmit=async event=>{event.preventDefault();try{await api('goals','POST',{title:e('goaltext').value,company_id:cid,interval_minutes:Number(e('interval').value)});e('goaltext').value='';await refresh()}catch(x){err(x)}};e('form').onsubmit=async event=>{event.preventDefault();try{await api('tasks','POST',{title:e('task').value,agent:e('role').value,company_id:cid});e('task').value='';await refresh()}catch(x){err(x)}};(async()=>{await companies();await agents();await refresh();setInterval(()=>refresh().catch(err),3000)})().catch(err)</script></body></html>
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI-HQ</title><style>*{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#172033;font:15px system-ui}aside{background:#151c29;color:white;padding:24px;width:220px;position:fixed;height:100vh}main{margin-left:220px;padding:32px;max-width:1400px}section{background:white;border:1px solid #dfe3e9;border-radius:12px;padding:20px;margin:16px 0}button,input,select,textarea{font:inherit;padding:10px;border:1px solid #c9ced8;border-radius:6px;max-width:100%}button{background:#245c46;color:white;cursor:pointer}aside button{display:block;width:100%;margin:10px 0;text-align:left;background:transparent;border:0}h1,h2{margin-top:0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.tile{border:1px solid #dfe3e9;padding:16px;border-radius:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere}textarea{width:100%}small{color:#667085} @media(max-width:700px){aside{position:static;width:auto;height:auto}main{margin:0;padding:15px}}</style></head><body><aside><h1>AI-HQ</h1><select id="company" aria-label="Workspace"></select><button id="new">+ New company</button><button onclick="show('overview')">Overview</button><button onclick="show('organization')">Organization</button><button onclick="show('queue')">Tasks</button><button onclick="show('delivery')">Code delivery</button><button onclick="show('activity')">Activity</button></aside><main><h1>Operations center</h1><p>Local AI execution · human-supervised workspace</p><p id="error" role="status"></p><section id="overview"><h2>Overview</h2><div class="grid" id="stats"></div></section><section id="organization"><h2>Organization & agent settings</h2><p>Founder → CEO → CTO → specialists (display hierarchy)</p><div class="grid" id="agents"></div></section><section id="goals"><h2>Company goals</h2><form id="goalform"><textarea id="goaltext" required maxlength="4000" placeholder="Set a company objective"></textarea><label>Repeat every (minutes; 0 = once) <input id="interval" type="number" min="0" max="43200" value="0"></label><button>Start goal</button></form><div id="goallist"></div></section><section id="queue"><h2>Task queue</h2><form id="form"><textarea id="task" required placeholder="Describe the task"></textarea><select id="role"></select><button>Assign and execute</button></form><div id="tasks"></div></section><section id="delivery">
+  <h2>Code delivery</h2>
+  <p id="delivery-target"></p>
+  <form id="delivery-form">
+    <label for="delivery-title">Describe a software change</label>
+    <textarea id="delivery-title" required maxlength="4000"></textarea>
+    <button>Prepare and test</button>
+  </form>
+</section>
+<dialog id="proposal-dialog" style="width:min(900px, 92vw); max-height:85vh">
+  <form method="dialog"><button>Close</button></form>
+  <h2>Review proposed change</h2>
+  <p id="proposal-target"></p>
+  <h3>Diff</h3>
+  <pre id="proposal-diff"></pre>
+  <h3>Test output</h3>
+  <pre id="proposal-tests"></pre>
+  <p id="proposal-error" role="status"></p>
+  <button id="approve">Approve and open draft PR</button>
+  <button id="reject">Reject</button>
+</dialog>
+<section id="activity"><h2>Execution history</h2><div id="events"></div></section></main><script>const e=id=>document.getElementById(id);let cid=1;function show(id){e(id).scrollIntoView({behavior:'smooth'})}async function api(path,method='GET',body){const r=await fetch('/api/'+path,{method,headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!r.ok)throw Error(await r.text());return r.json()}function node(tag,text,parent){const n=document.createElement(tag);n.textContent=text;parent.append(n);return n}function option(select,value,label){const n=node('option',label,select);n.value=value}function err(x){e('error').textContent=x.message}async function companies(){const list=await api('companies');e('company').replaceChildren();for(const c of list)option(e('company'),c.id,c.name);e('company').value=cid}async function agents(){const list=await api('agents?company_id='+cid);e('agents').replaceChildren();e('role').replaceChildren();for(const a of list){option(e('role'),a.role,a.role);const box=node('div','',e('agents'));box.className='tile';node('strong',a.role,box);node('p',a.model,box);const b=node('button','Configure',box);b.onclick=async()=>{const model=prompt('Ollama model',a.model);if(!model)return;const instructions=prompt('Agent instructions',a.instructions);if(!instructions)return;try{await api('agents/'+encodeURIComponent(a.role)+'?company_id='+cid,'PUT',{model,instructions});await agents()}catch(x){err(x)}}}}async function refresh(){const current=cid;const [tasks,events,goals]=await Promise.all([api('tasks?company_id='+current),api('events?company_id='+current),api('goals?company_id='+current)]);if(current!==cid)return;e('goallist').replaceChildren();for(const g of goals){const b=node('div',g.title+' · '+(g.enabled?'enabled':'paused'),e('goallist'));if(g.enabled){const p=node('button','Pause recurrence',b);p.onclick=async()=>{try{await api('goals/'+g.id+'/pause','POST');await refresh()}catch(x){err(x)}}}}e('stats').replaceChildren();for(const [label,value] of [['Queued',tasks.filter(t=>t.status==='queued').length],['Running',tasks.filter(t=>t.status==='running').length],['Completed',tasks.filter(t=>t.status==='completed').length],['Tokens',tasks.reduce((s,t)=>s+(t.tokens||0),0)]]){const b=node('div','',e('stats'));b.className='tile';node('small',label,b);node('h2',value,b)}e('tasks').replaceChildren();for(const t of tasks){const b=node('div','',e('tasks'));b.className='tile';node('strong',t.title,b);node('p',t.agent+' · '+t.status,b);taskActions(t,b)}e('events').replaceChildren();for(const v of events)node('p',v.created_at+' · #'+v.task_id+' · '+v.message,e('events'))}e('company').onchange=async()=>{cid=Number(e('company').value);try{await agents();await refresh()}catch(x){err(x)}};e('new').onclick=async()=>{const name=prompt('Company name');if(!name)return;try{cid=(await api('companies','POST',{name})).id;await companies();await agents();await refresh()}catch(x){err(x)}};e('goalform').onsubmit=async event=>{event.preventDefault();try{await api('goals','POST',{title:e('goaltext').value,company_id:cid,interval_minutes:Number(e('interval').value)});e('goaltext').value='';await refresh()}catch(x){err(x)}};e('form').onsubmit=async event=>{event.preventDefault();try{await api('tasks','POST',{title:e('task').value,agent:e('role').value,company_id:cid});e('task').value='';await refresh()}catch(x){err(x)}};(async()=>{await companies();await agents();await deliveryConfig();await refresh();setInterval(()=>refresh().catch(err),3000)})().catch(err)
+async function deliveryConfig() {
+  const config = await api('delivery/config');
+  e('delivery-form').hidden = !config.enabled;
+  e('delivery-target').textContent = config.enabled
+    ? config.repository + ' ? ' + config.base : config.reason;
+}
+e('delivery-form').onsubmit = async event => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector('button');
+  button.disabled = true;
+  try {
+    await api('delivery', 'POST', {title: e('delivery-title').value, company_id: cid});
+    e('delivery-title').value = '';
+    await refresh();
+  } catch (error) { err(error); }
+  finally { button.disabled = false; }
+};
+function taskActions(task, card) {
+  if (task.result && task.kind === 'delivery' && task.status === 'completed'
+      && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/i.test(task.result)) {
+    const link = node('a', 'Open draft PR', card);
+    link.href = task.result;
+  } else if (task.result) {
+    node('pre', task.result, card);
+  }
+  if (task.kind === 'delivery' && ['awaiting_approval', 'publish_failed'].includes(task.status)) {
+    node('button', 'Review change', card).onclick = () => reviewProposal(task).catch(err);
+  }
+  const action = task.status === 'queued' ? 'cancel' : task.status === 'failed' && task.attempts < 3 ? 'retry' : null;
+  if (action) {
+    node('button', action === 'cancel' ? 'Cancel task' : 'Retry task', card).onclick = async () => {
+      try { await api('tasks/' + task.id + '/' + action, 'POST'); await refresh(); }
+      catch (error) { err(error); }
+    };
+  }
+}
+async function reviewProposal(task) {
+  const proposal = await api('delivery/' + task.id);
+  e('proposal-target').textContent = proposal.repository + ' ? ' + proposal.branch + ' ? ' + proposal.base + ' ? ' + proposal.commit;
+  e('proposal-diff').textContent = proposal.diff;
+  e('proposal-tests').textContent = proposal.test_log || 'Test command exited successfully.';
+  e('proposal-error').textContent = '';
+  const dialog = e('proposal-dialog');
+  const approve = e('approve');
+  const reject = e('reject');
+  approve.textContent = task.status === 'publish_failed' ? 'Retry opening draft PR' : 'Approve and open draft PR';
+  reject.hidden = task.status === 'publish_failed';
+  async function decide(approved) {
+    approve.disabled = reject.disabled = true;
+    try {
+      await api('delivery/' + task.id + '/decision', 'POST', {commit: proposal.commit, approve: approved});
+      dialog.close();
+      await refresh();
+    } catch (error) { e('proposal-error').textContent = error.message; }
+    finally { approve.disabled = reject.disabled = false; }
+  }
+  approve.onclick = () => decide(true);
+  reject.onclick = () => decide(false);
+  if (!dialog.open) dialog.showModal();
+}
+</script></body></html>
