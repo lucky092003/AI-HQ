@@ -1,6 +1,7 @@
 import os
 import time
 from adapters import run_adapter
+import delivery
 import json
 import sqlite3
 import urllib.request
@@ -12,6 +13,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 DB = Path(__file__).with_name("hq.sqlite3")
+DELIVERY_ROOT = Path(__file__).with_name(".delivery")
 ROLES = ["CEO", "CTO", "Developer", "QA", "Security", "Database", "PR Reviewer", "DevOps", "UI/UX", "Marketing"]
 def connect():
     db = sqlite3.connect(DB, timeout=15)
@@ -25,11 +27,14 @@ def initialize():
         for name, definition in [("result","TEXT"),("company_id","INTEGER NOT NULL DEFAULT 1"),("model","TEXT"),("tokens","INTEGER DEFAULT 0"),("goal_id","INTEGER"),("parent_id","INTEGER"),("kind","TEXT DEFAULT 'work'"),("attempts","INTEGER NOT NULL DEFAULT 0")]:
             if name not in columns:
                 db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+        if "proposal" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN proposal TEXT")
         db.execute("CREATE TABLE IF NOT EXISTS companies(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")
         db.execute("INSERT OR IGNORE INTO companies VALUES(1,'Default workspace')")
         db.execute("CREATE TABLE IF NOT EXISTS agents(company_id INTEGER, role TEXT, model TEXT NOT NULL, instructions TEXT NOT NULL, PRIMARY KEY(company_id,role))")
         db.execute("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, task_id INTEGER, message TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         db.execute("UPDATE tasks SET status='failed', result='Interrupted by server restart' WHERE status='running'")
+        db.execute("UPDATE tasks SET status='publish_failed', result='Publishing interrupted. Retry to reconcile the draft PR.' WHERE status='publishing'")
         db.execute("CREATE TABLE IF NOT EXISTS goals(id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL, title TEXT NOT NULL, interval_minutes INTEGER NOT NULL DEFAULT 0, next_run INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1)")
         seed(db,1)
 
@@ -42,9 +47,21 @@ def execute(task_id):
         t = db.execute("SELECT t.*, a.instructions, a.model AS configured_model FROM tasks t JOIN agents a ON a.company_id=t.company_id AND a.role=t.agent WHERE t.id=?",(task_id,)).fetchone()
         if not t or t["status"] != "queued":
             return
-        if db.execute("UPDATE tasks SET status='running', model=?, attempts=attempts+1 WHERE id=? AND status='queued'",(t["configured_model"],task_id)).rowcount != 1:
+        model = "codex" if t["kind"] == "delivery" else t["configured_model"]
+        if db.execute("UPDATE tasks SET status='running', model=?, attempts=attempts+1 WHERE id=? AND status='queued'",(model,task_id)).rowcount != 1:
             return
         db.execute("INSERT INTO events(task_id,message) VALUES(?,?)",(task_id,"Execution started"))
+    if t["kind"] == "delivery":
+        try:
+            proposal = json.dumps(delivery.prepare(t["title"], work_root=DELIVERY_ROOT))
+            status, result = "awaiting_approval", "Tests passed. Review the proposed commit."
+        except Exception as exc:
+            proposal = None
+            status, result = "failed", f"Delivery preparation failed: {exc}"
+        with closing(connect()) as db, db:
+            db.execute("UPDATE tasks SET status=?,result=?,proposal=? WHERE id=?", (status,result,proposal,task_id))
+            db.execute("INSERT INTO events(task_id,message) VALUES(?,?)", (task_id,status))
+        return
     try:
         prompt = t["title"]
         with closing(connect()) as db:
@@ -92,9 +109,12 @@ def worker(stop):
                 if not active:
                     db.execute("INSERT INTO tasks(title,agent,company_id,goal_id,kind) VALUES(?,'CTO',?,?,'plan')",(g["title"],g["company_id"],g["id"]))
                 db.execute("UPDATE goals SET next_run=? WHERE id=?",(now+g["interval_minutes"]*60,g["id"]))
-            row=db.execute("SELECT id FROM tasks WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
+            row=db.execute("SELECT id,status FROM tasks WHERE status IN ('queued','approved') ORDER BY id LIMIT 1").fetchone()
         if row:
-            execute(row[0])
+            if row["status"] == "approved":
+                publish_delivery(row["id"])
+            else:
+                execute(row["id"])
         else:
             stop.wait(2)
 
@@ -109,6 +129,21 @@ async def lifespan(app):
 
 app=FastAPI(title="AI-HQ",lifespan=lifespan)
 
+
+def publish_delivery(task_id):
+    with closing(connect()) as db, db:
+        if not db.execute("UPDATE tasks SET status='publishing' WHERE id=? AND status='approved'", (task_id,)).rowcount:
+            return
+        task = db.execute("SELECT title,proposal FROM tasks WHERE id=?", (task_id,)).fetchone()
+    try:
+        result = delivery.publish(json.loads(task["proposal"]), task["title"], work_root=DELIVERY_ROOT)
+        status = "completed"
+    except Exception as exc:
+        status, result = "publish_failed", f"Publishing failed: {exc}"
+    with closing(connect()) as db, db:
+        db.execute("UPDATE tasks SET status=?,result=? WHERE id=?", (status,result,task_id))
+        db.execute("INSERT INTO events(task_id,message) VALUES(?,?)", (task_id,status))
+
 class Task(BaseModel):
     title: str=Field(min_length=1,max_length=12000)
     agent: str
@@ -120,6 +155,55 @@ class Company(BaseModel):
 class AgentConfig(BaseModel):
     model: str=Field(min_length=1,max_length=100)
     instructions: str=Field(min_length=1,max_length=12000)
+
+
+class DeliveryRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=4000)
+    company_id: int = 1
+
+
+class DeliveryDecision(BaseModel):
+    commit: str = Field(pattern=r"^[a-f0-9]{40,64}$")
+    approve: bool
+
+
+@app.get("/api/delivery/config")
+def delivery_config():
+    try:
+        repository, base, _ = delivery.configuration()
+    except ValueError as exc:
+        return {"enabled": False, "reason": str(exc)}
+    return {"enabled": True, "repository": repository, "base": base}
+
+
+@app.post("/api/delivery", status_code=201)
+def queue_delivery(body: DeliveryRequest):
+    if not body.title.strip():
+        raise HTTPException(422, "Describe the requested software change")
+    config = delivery_config()
+    if not config["enabled"]:
+        raise HTTPException(409, config["reason"])
+    with closing(connect()) as db, db:
+        if not db.execute("SELECT 1 FROM companies WHERE id=?", (body.company_id,)).fetchone():
+            raise HTTPException(404, "Company not found")
+        task_id = db.execute("INSERT INTO tasks(title,agent,company_id,kind) VALUES(?,'Developer',?,'delivery')",
+                             (body.title.strip(),body.company_id)).lastrowid
+        return {"id": task_id, "status": "queued"}
+
+
+@app.post("/api/delivery/{task_id}/decision")
+def decide_delivery(task_id: int, body: DeliveryDecision):
+    with closing(connect()) as db, db:
+        task = db.execute("SELECT status,proposal FROM tasks WHERE id=? AND kind='delivery'", (task_id,)).fetchone()
+        if not task:
+            raise HTTPException(404, "Delivery task not found")
+        if task["status"] not in {"awaiting_approval", "publish_failed"} or json.loads(task["proposal"])["commit"] != body.commit:
+            raise HTTPException(409, "This proposal is no longer available for review")
+        status = "approved" if body.approve else "cancelled"
+        if not db.execute("UPDATE tasks SET status=?,result=NULL WHERE id=? AND status=?", (status,task_id,task["status"])).rowcount:
+            raise HTTPException(409, "This proposal was already reviewed")
+        db.execute("INSERT INTO events(task_id,message) VALUES(?,?)", (task_id,status))
+        return {"status": status}
 
 @app.get("/api/companies")
 def companies():
@@ -151,7 +235,18 @@ def configure(role:str,body:AgentConfig,company_id:int=1):
 @app.get("/api/tasks")
 def tasks(company_id:int=1):
     with closing(connect()) as db:
-        return [dict(r) for r in db.execute("SELECT * FROM tasks WHERE company_id=? ORDER BY id DESC",(company_id,))]
+        return [dict(r) for r in db.execute("SELECT id,title,agent,status,result,company_id,model,tokens,goal_id,parent_id,kind,attempts FROM tasks WHERE company_id=? ORDER BY id DESC",(company_id,))]
+
+
+@app.get("/api/delivery/{task_id}")
+def delivery_proposal(task_id: int):
+    with closing(connect()) as db:
+        row = db.execute("SELECT proposal FROM tasks WHERE id=? AND kind='delivery'", (task_id,)).fetchone()
+        if not row or not row["proposal"]:
+            raise HTTPException(404, "Proposal not ready")
+        proposal = json.loads(row["proposal"])
+        proposal.pop("directory", None)
+        return proposal
 
 @app.post("/api/tasks",status_code=201)
 def create(task:Task):
