@@ -1,4 +1,5 @@
 import os
+from adapters import run_adapter
 import json
 import sqlite3
 import urllib.request
@@ -43,15 +44,20 @@ def execute(task_id):
             return
         db.execute("INSERT INTO events(task_id,message) VALUES(?,?)",(task_id,"Execution started"))
     try:
-        payload = json.dumps({"model":t["configured_model"],"messages":[{"role":"system","content":t["instructions"]},{"role":"user","content":t["title"]}],"stream":False,"options":{"num_predict":1024}}).encode()
-        req = urllib.request.Request("http://127.0.0.1:11434/api/chat",data=payload,headers={"Content-Type":"application/json"})
-        with urllib.request.urlopen(req,timeout=180) as response:
-            data=json.load(response)
-        result=data["message"]["content"]
-        tokens=int(data.get("prompt_eval_count",0))+int(data.get("eval_count",0))
-        status="completed"
+        if t["configured_model"] in ("codex", "claude"):
+            result = run_adapter(t["configured_model"], t["instructions"] + "\nTask: " + t["title"])
+            tokens = 0
+            status = "completed"
+        else:
+            payload = json.dumps({"model":t["configured_model"],"messages":[{"role":"system","content":t["instructions"]},{"role":"user","content":t["title"]}],"stream":False,"options":{"num_predict":1024}}).encode()
+            req = urllib.request.Request("http://127.0.0.1:11434/api/chat",data=payload,headers={"Content-Type":"application/json"})
+            with urllib.request.urlopen(req,timeout=180) as response:
+                data=json.load(response)
+            result=data["message"]["content"]
+            tokens=int(data.get("prompt_eval_count",0))+int(data.get("eval_count",0))
+            status="completed"
     except Exception as exc:
-        result="Ollama execution failed: "+str(exc)
+        result="Execution failed: "+str(exc)
         status="failed"
         tokens=0
     with closing(connect()) as db, db:
