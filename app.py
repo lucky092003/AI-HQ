@@ -1,4 +1,5 @@
 import os
+import time
 from adapters import run_adapter
 import json
 import sqlite3
@@ -21,7 +22,7 @@ def initialize():
     with closing(connect()) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, agent TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued')")
         columns = {r[1] for r in db.execute("PRAGMA table_info(tasks)")}
-        for name, definition in [("result","TEXT"),("company_id","INTEGER NOT NULL DEFAULT 1"),("model","TEXT"),("tokens","INTEGER DEFAULT 0")]:
+        for name, definition in [("result","TEXT"),("company_id","INTEGER NOT NULL DEFAULT 1"),("model","TEXT"),("tokens","INTEGER DEFAULT 0"),("goal_id","INTEGER"),("parent_id","INTEGER"),("kind","TEXT DEFAULT 'work'")]:
             if name not in columns:
                 db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
         db.execute("CREATE TABLE IF NOT EXISTS companies(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")
@@ -29,6 +30,7 @@ def initialize():
         db.execute("CREATE TABLE IF NOT EXISTS agents(company_id INTEGER, role TEXT, model TEXT NOT NULL, instructions TEXT NOT NULL, PRIMARY KEY(company_id,role))")
         db.execute("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, task_id INTEGER, message TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         db.execute("UPDATE tasks SET status='failed', result='Interrupted by server restart' WHERE status='running'")
+        db.execute("CREATE TABLE IF NOT EXISTS goals(id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL, title TEXT NOT NULL, interval_minutes INTEGER NOT NULL DEFAULT 0, next_run INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1)")
         seed(db,1)
 
 def seed(db,cid):
@@ -44,12 +46,15 @@ def execute(task_id):
             return
         db.execute("INSERT INTO events(task_id,message) VALUES(?,?)",(task_id,"Execution started"))
     try:
+        prompt = t["title"]
+        if t["kind"] == "plan":
+            prompt += "\nReturn ONLY a JSON array of 1 to 5 objects with agent and title keys. Allowed agents: " + ", ".join(ROLES[2:]) + ". Each title must be a self-contained actionable analysis task. Do not request external writes."
         if t["configured_model"] in ("codex", "claude"):
-            result = run_adapter(t["configured_model"], t["instructions"] + "\nTask: " + t["title"])
+            result = run_adapter(t["configured_model"], t["instructions"] + "\nTask: " + prompt)
             tokens = 0
             status = "completed"
         else:
-            payload = json.dumps({"model":t["configured_model"],"messages":[{"role":"system","content":t["instructions"]},{"role":"user","content":t["title"]}],"stream":False,"options":{"num_predict":1024}}).encode()
+            payload = json.dumps({"model":t["configured_model"],"messages":[{"role":"system","content":t["instructions"]},{"role":"user","content":prompt}],"stream":False,"options":{"num_predict":1024}}).encode()
             req = urllib.request.Request("http://127.0.0.1:11434/api/chat",data=payload,headers={"Content-Type":"application/json"})
             with urllib.request.urlopen(req,timeout=180) as response:
                 data=json.load(response)
@@ -61,12 +66,28 @@ def execute(task_id):
         status="failed"
         tokens=0
     with closing(connect()) as db, db:
+        if status == "completed" and t["kind"] == "plan":
+            try:
+                plan = json.loads(result.strip().removeprefix("```json").removesuffix("```").strip())
+                if not isinstance(plan,list) or not 1 <= len(plan) <= 5 or any(not isinstance(p,dict) or p.get("agent") not in ROLES[2:] or not isinstance(p.get("title"),str) or not 1 <= len(p["title"]) <= 4000 for p in plan):
+                    raise ValueError("Invalid delegation plan")
+                for p in plan:
+                    db.execute("INSERT INTO tasks(title,agent,company_id,goal_id,parent_id) VALUES(?,?,?,?,?)",(p["title"],p["agent"],t["company_id"],t["goal_id"],task_id))
+            except (ValueError,TypeError) as exc:
+                status="failed"
+                result="Invalid plan: "+str(exc)+"\n"+result
         db.execute("UPDATE tasks SET status=?,result=?,tokens=? WHERE id=?",(status,result,tokens,task_id))
         db.execute("INSERT INTO events(task_id,message) VALUES(?,?)",(task_id,status))
 
 def worker(stop):
     while not stop.is_set():
-        with closing(connect()) as db:
+        with closing(connect()) as db, db:
+            now=int(time.time())
+            for g in db.execute("SELECT * FROM goals WHERE enabled=1 AND interval_minutes>0 AND next_run<=?",(now,)).fetchall():
+                active=db.execute("SELECT 1 FROM tasks WHERE goal_id=? AND status IN ('queued','running')",(g["id"],)).fetchone()
+                if not active:
+                    db.execute("INSERT INTO tasks(title,agent,company_id,goal_id,kind) VALUES(?,'CTO',?,?,'plan')",(g["title"],g["company_id"],g["id"]))
+                db.execute("UPDATE goals SET next_run=? WHERE id=?",(now+g["interval_minutes"]*60,g["id"]))
             row=db.execute("SELECT id FROM tasks WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
         if row:
             execute(row[0])
@@ -144,3 +165,31 @@ def events(company_id:int=1):
 @app.get("/",response_class=HTMLResponse)
 def home():
     return Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
+
+class Goal(BaseModel):
+    title: str=Field(min_length=1,max_length=4000)
+    company_id: int=1
+    interval_minutes: int=Field(default=0,ge=0,le=43200)
+
+@app.post("/api/goals",status_code=201)
+def create_goal(body:Goal):
+    if 0 < body.interval_minutes < 15:
+        raise HTTPException(422,"Minimum recurring interval is 15 minutes")
+    with closing(connect()) as db, db:
+        if not db.execute("SELECT 1 FROM companies WHERE id=?",(body.company_id,)).fetchone():
+            raise HTTPException(404,"Company not found")
+        gid=db.execute("INSERT INTO goals(company_id,title,interval_minutes,next_run) VALUES(?,?,?,?)",(body.company_id,body.title,body.interval_minutes,int(time.time())+body.interval_minutes*60)).lastrowid
+        db.execute("INSERT INTO tasks(title,agent,company_id,goal_id,kind) VALUES(?,'CTO',?,?,'plan')",(body.title,body.company_id,gid))
+        return {"id":gid}
+
+@app.get("/api/goals")
+def goals(company_id:int=1):
+    with closing(connect()) as db:
+        return [dict(r) for r in db.execute("SELECT * FROM goals WHERE company_id=?",(company_id,))]
+
+@app.post("/api/goals/{gid}/pause")
+def pause_goal(gid:int):
+    with closing(connect()) as db, db:
+        if not db.execute("UPDATE goals SET enabled=0 WHERE id=?",(gid,)).rowcount:
+            raise HTTPException(404,"Goal not found")
+        return {"ok":True}
