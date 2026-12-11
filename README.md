@@ -1,14 +1,22 @@
 # AI-HQ
 
-A self-hosted, Paperclip-inspired AI agent orchestration platform for human-supervised software teams. Use company goals to generate specialist tasks and execute them with local Ollama or configured coding CLIs.
+A local control room for AI-assisted software delivery. Give a CTO agent a goal, let specialists work through the requirements, then review the Developer's tested patch before AI-HQ opens a GitHub draft PR.
 
-**Status: experimental development preview.** Not a complete Paperclip replacement or production-ready service.
+**Experimental preview for a single local operator.**
+
+```mermaid
+flowchart LR
+  Goal[Software goal] --> CTO[CTO plan] --> Specialists[Specialist findings]
+  Specialists --> Developer[Codex patch and local tests]
+  Developer --> Review[Review diff and test output] --> PR[Draft pull request]
+```
 
 ## Contents
 
 - [Features](#features)
 - [Requirements](#requirements)
 - [Windows setup](#windows-setup)
+- [From a goal to a draft PR](#from-a-goal-to-a-draft-pr)
 - [AI providers](#ai-providers)
 - [Using AI-HQ](#using-ai-hq)
 - [Architecture](#architecture)
@@ -27,7 +35,8 @@ A self-hosted, Paperclip-inspired AI agent orchestration platform for human-supe
 - Single background worker, Ollama token counts and basic dashboard.
 - Experimental Codex and Claude CLI adapters with restricted capabilities.
 
-Not implemented: autonomous code editing, GitHub issue/PR writes, approval center, enforced budgets, full agent memory, multi-user authentication, production deployment and full end-to-end tests.
+- One-time software delivery goals. The Developer waits for specialist results, then Codex proposes a patch and AI-HQ runs the configured tests before requesting approval.
+- Review the exact commit, diff, and test output in the dashboard. Approval queues a draft PR for that commit.
 
 ## Requirements
 
@@ -68,6 +77,23 @@ python3 -m venv .venv
 
 Stop the server with Ctrl+C. To update, stop it, back up the database, run `git pull origin main`, and restart.
 
+## From a goal to a draft PR
+
+Use a GitHub repository you control and start with a small change, such as “Trim leading and trailing whitespace before saving a display name.” The example test command below is for a Python project. Install the repository's test dependencies and configure Git push credentials and an authenticated GitHub CLI session. Install and sign in to Codex. By default, CTO and specialist tasks use Ollama. Start Ollama and pull the configured model, or choose a configured provider under agent settings.
+
+```powershell
+$env:AI_HQ_DELIVERY_REPO = 'your-account/your-test-repo'
+$env:AI_HQ_DELIVERY_BASE = 'main'
+$env:AI_HQ_DELIVERY_TEST = '["python","-m","unittest","discover","-s","tests","-v"]'
+.\start.ps1
+```
+
+1. Open [the local dashboard](http://127.0.0.1:8765), enter your objective under **Company goals**, and select **Prepare a tested code change for this goal**.
+2. Track the CTO and specialist tasks in **Tasks**. The patch starts after all specialist tasks complete. You can retry a failed specialist task from the queue.
+3. Select **Review change** to inspect the diff, test output, GitHub destination, and commit. Select **Approve and open draft PR** to publish it.
+
+For a small change that already has clear requirements, submit it directly under **Code delivery**. Both paths use a fresh checkout, the operator's configured test command, and the same review screen. Tests run as the local app user, so use a trusted repository and test command. This preview has one configured delivery repository per server.
+
 ## AI providers
 
 ### Ollama (default)
@@ -90,13 +116,13 @@ $env:AI_HQ_WORKSPACE = "C:\Projects\YourProject"
 .\start.ps1
 ```
 
-Replace the example path with an existing directory. In agent settings, enter exactly `codex` as the model. The adapter invokes `codex exec --sandbox read-only -`. It is intended for analysis, not autonomous edits or PRs.
+Replace the example path with an existing directory. In agent settings, enter exactly `codex` as the model. The adapter invokes `codex exec --sandbox read-only -`. For delivery tasks, AI-HQ runs it against the fresh checkout and applies its proposed diff.
 
 ### Claude Code (experimental)
 
 Follow https://code.claude.com/docs/en/setup for installation and authentication. Verify `claude --version`. Set AI_HQ_WORKSPACE as above and enter exactly `claude` in agent settings. The adapter uses print mode with tools disabled; it is not a repository-editing agent.
 
-Both CLI adapters currently reject .cmd and .bat launchers. A supported native executable must be on PATH. CLI compatibility and authenticated execution have not been verified end-to-end. Provider accounts, usage limits and charges apply independently of AI-HQ.
+On Windows, the adapter can launch Codex installed through npm if Node.js and the npm Codex launcher are on PATH. For other installations, set `AI_HQ_CODEX_EXECUTABLE` or `AI_HQ_CLAUDE_EXECUTABLE` to a native executable. Provider accounts, usage limits and charges apply independently of AI-HQ.
 
 ### Environment variables
 
@@ -171,7 +197,9 @@ Interactive OpenAPI documentation: http://127.0.0.1:8765/docs
 
 Task example: `{"title":"Draft a test plan","agent":"QA","company_id":1}`.
 
-Goal example: `{"title":"Review launch readiness","company_id":1,"interval_minutes":240}`.
+Recurring analysis goal: `{"title":"Review launch readiness","company_id":1,"interval_minutes":240}`.
+
+One-time delivery goal: `{"title":"Trim whitespace before saving display names","company_id":1,"deliver_code":true}`.
 
 ## Data and security
 
@@ -201,9 +229,9 @@ Goal example: `{"title":"Review launch readiness","company_id":1,"interval_minut
 
 ## Development and roadmap
 
-Before submitting changes, run `python -m compileall app.py adapters.py`, start the server, exercise company creation, agent configuration, task execution, goal delegation, pause and restart behavior. These are suggested checks, not evidence of a passing test suite.
+Run `python -m unittest discover -s tests -v` before submitting changes. The delivery tests use temporary Git repositories and substitute model and GitHub responses so they can run without provider credentials.
 
-Planned work: isolated project workspaces, safe coding adapters, GitHub integration, dependency-aware task execution, approval gates, budget limits, provider health checks, automated tests, authentication and deployment hardening.
+Planned work includes permissions and budget limits, repository settings per company, CI and review status in the dashboard, and general task dependencies.
 
 Contributions should use separate branches and pull requests. Do not include secrets or real customer data in issues or test fixtures.
 

@@ -1,3 +1,5 @@
+import io
+import json
 import sys
 import tempfile
 import unittest
@@ -42,7 +44,7 @@ class DeliveryTests(unittest.TestCase):
 
     def prepare(self):
         real_prepare = delivery.prepare
-        with patch.object(delivery, "prepare", side_effect=lambda title, work_root: real_prepare(title, work_root=work_root, clone_url=str(self.source))):
+        with patch.object(delivery, "prepare", side_effect=lambda title, **kwargs: real_prepare(title, clone_url=str(self.source), **kwargs)):
             task = app.queue_delivery(app.DeliveryRequest(title="Update value.txt"))
             app.execute(task["id"])
         return task["id"]
@@ -74,6 +76,28 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(list(self.checkouts.iterdir()))
         with self.assertRaises(HTTPException):
             app.delivery_proposal(task_id)
+
+    def test_company_goal_waits_for_specialist_and_passes_findings_to_codex(self):
+        app.create_goal(app.Goal(title="Update value.txt", deliver_code=True))
+        planner = app.tasks()[0]
+        responses = [
+            io.BytesIO(json.dumps({"message": {"content": '[{"agent":"QA","title":"Check expected value"}]'}}).encode()),
+            io.BytesIO(b'{"message":{"content":"The file must contain after."}}'),
+        ]
+        with patch.object(app.urllib.request, "urlopen", side_effect=responses):
+            app.execute(planner["id"])
+            task, specialist, _ = app.tasks()
+            self.assertTrue(task["waiting_for_specialists"])
+            with app.closing(app.connect()) as db:
+                self.assertEqual(app.next_task(db)["id"], specialist["id"])
+            app.execute(specialist["id"])
+        with app.closing(app.connect()) as db:
+            self.assertEqual(app.next_task(db)["id"], task["id"])
+        real_prepare = delivery.prepare
+        with patch.object(delivery, "prepare", side_effect=lambda title, **kwargs: real_prepare(title, clone_url=str(self.source), **kwargs)):
+            app.execute(task["id"])
+        self.assertIn("The file must contain after.", delivery.run_adapter.call_args.args[1])
+        self.assertEqual(app.tasks()[0]["status"], "awaiting_approval")
 
     def test_publisher_rejects_changed_destination(self):
         task_id = self.prepare()
